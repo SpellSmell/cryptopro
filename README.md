@@ -256,6 +256,7 @@ cat README.md | ssh -q $(whoami)@localhost 'docker exec -i cryptopro /scripts/si
 * `/healthcheck` - проверка работоспособности (`GET`)
 * `/certificates` - все установленные сертификаты пользователя (`GET`)
 * `/sign` - подписание документов (`POST`)
+* `/sign2` - подписание через `cryptcp`, им пользуется CRM (`POST`)
 * `/cosign` - добавление еще одной подписи к документу (`POST`)
 * `/verify` - проверка подписанного документа (`POST`)
 * `/unsign` - получение исходного файла без подписей (`POST`)
@@ -362,6 +363,20 @@ curl -sS -X POST --data-binary @- "http://localhost:8095/sign?$CERT_QUERY" < REA
 ```
 
 Вернется `JSON` - документ, в `signedContent` будет содержаться подписанный файл.
+
+## `/sign2` - подписание через `cryptcp` (им пользуется CRM)
+
+Параметры: `sha` - отпечаток сертификата, `detached=1` - открепленная подпись (иначе прикрепленная),
+`pin` - пин-код контейнера. Если у контейнера пароля нет, `pin` не передают или передают пустым:
+с любым пин-кодом `cryptcp` отвечает «wrong PIN was presented».
+
+```sh
+curl -sS -X POST --data-binary @- "http://localhost:8081/sign2?detached=1&sha=054F317C30133BCCC6B3137853BB90CB717A7E26" < README.md
+```
+
+Ответ - `{"status":"ok","signedContent":"..."}`. Если `cryptcp` подпись не создал, ответ `500` и
+`{"status":"fail","errMsg":"cryptcp не создал подпись (код 107): Error: ... [ErrorCode: 0x8010006b]","errCode":500}`.
+До декабря 2026 вместо этого возвращался `ok` с пустым `signedContent`.
 
 ## `/cosign` - добавление еще одной подписи к документу
 

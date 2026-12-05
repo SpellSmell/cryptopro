@@ -99,44 +99,93 @@ class Controller {
     return $response->withJson($data);
   }
 
+    /**
+     * Подпись через cryptcp: detached=1 — открепленная (.sgn), иначе прикрепленная (.sig).
+     *
+     * pin необязателен: у контейнера без пароля его не передают совсем, иначе cryptcp
+     * отвечает «wrong PIN». Если cryptcp не создал подпись, отвечаем 500 и
+     * {"status":"fail","errMsg":...} с его сообщением, а не «ok» с пустым signedContent.
+     */
     public function sign2(Request $request, Response $response, array $args)
     {
         $this->getFile($request);
         $this->checkEmptyFile();
-        $cert = $this->getCertByQuery($request);
 
-        $pin = $request->getQueryParams()['pin'];
+        $query = $request->getQueryParams();
+        $sha = (string)($query['sha'] ?? '');
+        $pin = (string)($query['pin'] ?? '');
+        $detached = ($query['detached'] ?? '') == 1;
 
-        $detached = $request->getQueryParams()['detached'] == 1;
+        if ($sha === '') {
+            return $this->fail($response, 'Не указан отпечаток сертификата (sha)', 400);
+        }
 
         $fileName = tempnam('/tmp/', 'mess');
         file_put_contents($fileName, $this->content);
+        $signedFile = $fileName . ($detached ? '.sgn' : '.sig');
 
-        $sha = $request->getQueryParams()['sha'];
+        $command = '/opt/cprocsp/bin/amd64/cryptcp ' . ($detached ? '-signf' : '-sign')
+            . ' -dir /tmp -cert -thumbprint ' . escapeshellarg($sha) . ' -nochain'
+            . ($pin !== '' ? ' --pin ' . escapeshellarg($pin) : '')
+            . ' ' . escapeshellarg($fileName) . ' 2>&1 </dev/null';
+        $output = [];
+        $returnCode = 0;
+        exec($command, $output, $returnCode);
 
-        if($detached){
-            $command =            "/opt/cprocsp/bin/amd64/cryptcp -signf -dir /tmp  -cert -thumbprint \"{$sha}\" -nochain --pin {$pin} {$fileName}";
-            exec($command);
-            $this->signedContent = file_get_contents($fileName.'.sgn');
-        }else{
-            $command =            "/opt/cprocsp/bin/amd64/cryptcp -sign -dir /tmp  -cert -thumbprint \"{$sha}\" -nochain --pin {$pin} {$fileName}";
-            exec($command);
-            $this->signedContent = file_get_contents($fileName.'.sig');
-        }
-//        throw new \Exception();
+        $signedContent = is_file($signedFile) ? (string)file_get_contents($signedFile) : '';
+        @unlink($fileName);
+        @unlink($signedFile);
 
         exec("/usr/bin/find /tmp -wholename '*mess*' -ctime +1 -delete");
 
-        $this->signedContent = str_replace(["\r", "\n"], '', $this->signedContent);
+        $signedContent = str_replace(["\r", "\n"], '', $signedContent);
+
+        if ($returnCode !== 0 || $signedContent === '') {
+            return $this->fail(
+                $response,
+                'cryptcp не создал подпись (код ' . $returnCode . '): ' . $this->cryptcpError($output),
+                500
+            );
+        }
 
         $data = [
             'status' => 'ok',
-            'signedContent' => $this->signedContent
+            'signedContent' => $signedContent
         ];
 
         $response->getBody()->write(json_encode($this->utf8ize($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)), 200, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
 
         return $response;
+    }
+
+    /**
+     * Ответ об ошибке в формате остальных ошибок сервиса. Исключение тут не годится:
+     * в Slim 4 обработчики из index.php не подключены, и клиент получил бы пустой ответ 500.
+     */
+    private function fail(Response $response, string $message, int $httpCode): Response
+    {
+        $response->getBody()->write(json_encode(
+            ['status' => 'fail', 'errMsg' => $message, 'errCode' => $httpCode],
+            JSON_UNESCAPED_UNICODE
+        ));
+
+        return $response->withStatus($httpCode)->withHeader('Content-Type', 'application/json');
+    }
+
+    /**
+     * Строки ошибки из вывода cryptcp, например
+     * «Error: The card cannot be accessed because the wrong PIN was presented. [ErrorCode: 0x8010006b]».
+     */
+    private function cryptcpError(array $output): string
+    {
+        $lines = array_values(array_filter(array_map('trim', $output), function ($line) {
+            return preg_match('/error|0x[0-9a-f]{8}/i', $line) === 1;
+        }));
+        if (!$lines) {
+            $lines = array_slice(array_values(array_filter(array_map('trim', $output), 'strlen')), -3);
+        }
+
+        return $lines ? implode(' ', $lines) : 'вывода нет';
     }
 
   public function verify(Request $request, Response $response, array $args)
